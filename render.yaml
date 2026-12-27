@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: kaggle-gpu-gateway
+    runtime: python
+    plan: free
+    buildCommand: pip install .
+    startCommand: uvicorn gateway.main:get_app --factory --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.11"
+      - key: API_TOKEN
+        sync: false
+      - key: WORKER_TOKEN
+        sync: false
+      - key: KAGGLE_API_TOKEN
+        sync: false
+      - key: KAGGLE_KERNEL_ID
+        sync: false
+      - key: AUTO_BOOT_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: "INFO"
