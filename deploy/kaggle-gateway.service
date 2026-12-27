@@ -1,0 +1,16 @@
+[Unit]
+Description=Kaggle GPU Gateway (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/kaggle-gpu-gateway
+EnvironmentFile=/opt/kaggle-gpu-gateway/.env
+ExecStart=/opt/kaggle-gpu-gateway/.venv/bin/uvicorn gateway.main:get_app --factory --host 127.0.0.1 --port 8000 --workers 1
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
