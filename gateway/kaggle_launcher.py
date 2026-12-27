@@ -1,0 +1,149 @@
+"""Asynchronous Kaggle CLI kernel launcher with cooldown and locking."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+
+from fastapi import HTTPException, status
+
+from .config import GatewaySettings
+from .models import ComputeDevice, WorkerState
+from .state import GatewayState
+
+logger = logging.getLogger("gateway.launcher")
+
+
+class KaggleLauncher:
+    """Debounces and invokes `kaggle kernels push` to wake the GPU or CPU worker."""
+
+    def __init__(self, settings: GatewaySettings, state: GatewayState) -> None:
+        self.settings = settings
+        self.state = state
+
+    def _prepare_kernel_dir(
+        self,
+        accelerator: ComputeDevice,
+        machine_shape: str | None = None,
+    ) -> Path:
+        kernel_dir = self.settings.kernel_dir
+        metadata = kernel_dir / "kernel-metadata.json"
+        enable_gpu = accelerator == ComputeDevice.GPU
+        resolved_shape = (machine_shape or "NvidiaTeslaT4").strip() if enable_gpu else None
+
+        if self.settings.kaggle_kernel_id:
+            try:
+                from scripts.build_kaggle_kernel import write_kernel_bundle
+
+                write_kernel_bundle(
+                    kernel_dir,
+                    self.settings.kaggle_kernel_id,
+                    enable_gpu=enable_gpu,
+                    is_private=True,
+                    machine_shape=resolved_shape,
+                    default_gateway_url=self.settings.public_url,
+                    default_worker_token=self.settings.worker_token,
+                )
+                logger.info(
+                    "Prepared Kaggle kernel bundle at %s (id=%s, enable_gpu=%s, machine_shape=%s)",
+                    kernel_dir,
+                    self.settings.kaggle_kernel_id,
+                    enable_gpu,
+                    resolved_shape,
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to auto-build Kaggle kernel bundle: {exc}",
+                ) from exc
+        elif metadata.is_file():
+            data = json.loads(metadata.read_text(encoding="utf-8"))
+            changed = False
+            if bool(data.get("enable_gpu")) != enable_gpu:
+                data["enable_gpu"] = enable_gpu
+                changed = True
+            if enable_gpu and data.get("machine_shape") != resolved_shape:
+                data["machine_shape"] = resolved_shape
+                changed = True
+            elif not enable_gpu and "machine_shape" in data:
+                data.pop("machine_shape", None)
+                changed = True
+            if changed:
+                metadata.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+        if not metadata.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=(
+                    f"Kaggle kernel metadata not found at {metadata}. "
+                    "Set KAGGLE_KERNEL_ID=username/kernel-slug to auto-generate it."
+                ),
+            )
+        return kernel_dir
+
+    async def ensure_worker_booting(
+        self,
+        accelerator: ComputeDevice = ComputeDevice.GPU,
+        machine_shape: str | None = None,
+    ) -> WorkerState:
+        """Return ONLINE if worker is live, or push kernel once per cooldown."""
+        if self.state.is_worker_online():
+            return WorkerState.SHUTTING_DOWN if self.state.shutdown_requested else WorkerState.ONLINE
+
+        if not self.settings.auto_boot_enabled:
+            logger.info("Auto-boot disabled; leaving worker in current state.")
+            return self.state.current_state()
+
+        async with self.state.boot_lock:
+            if self.state.is_worker_online():
+                return WorkerState.SHUTTING_DOWN if self.state.shutdown_requested else WorkerState.ONLINE
+
+            now = time.time()
+            elapsed = now - self.state.last_boot_push
+            if self.state.last_boot_push > 0 and elapsed < self.settings.boot_cooldown_s:
+                logger.debug("Skipping kernel push; cooldown active (%.1fs elapsed).", elapsed)
+                return WorkerState.BOOTING
+
+            kernel_dir = self._prepare_kernel_dir(accelerator, machine_shape=machine_shape)
+            self.state.mark_boot_pushed(now, accelerator=accelerator)
+            logger.info("Pushing Kaggle kernel from %s (accelerator=%s)", kernel_dir, accelerator.value)
+
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    self.settings.kaggle_cli,
+                    "kernels",
+                    "push",
+                    "-p",
+                    str(kernel_dir),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60)
+            except FileNotFoundError as exc:
+                self.state.clear_boot_push()
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Kaggle CLI not found: {self.settings.kaggle_cli!r}",
+                ) from exc
+            except asyncio.TimeoutError as exc:
+                self.state.clear_boot_push()
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="Timed out invoking Kaggle CLI to boot GPU worker",
+                ) from exc
+
+            stdout = stdout_b.decode("utf-8", errors="replace").strip()
+            stderr = stderr_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0:
+                self.state.clear_boot_push()
+                logger.error("Kaggle kernel push failed (rc=%s): %s %s", proc.returncode, stderr, stdout)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Kaggle push failed: {stderr or stdout or 'unknown error'}",
+                )
+
+            logger.info("Kaggle kernel push succeeded: %s", stdout or "ok")
+            return WorkerState.BOOTING
