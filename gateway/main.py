@@ -43,6 +43,7 @@ def create_app(settings: Optional[GatewaySettings] = None) -> FastAPI:
     state = GatewayState(
         heartbeat_ttl_s=resolved.heartbeat_ttl_s,
         history_limit=resolved.completed_history_limit,
+        boot_cooldown_s=resolved.boot_cooldown_s,
     )
     app.state.settings = resolved
     app.state.gateway_state = state

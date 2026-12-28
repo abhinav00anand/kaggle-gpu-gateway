@@ -14,8 +14,8 @@ import logging
 import os
 import threading
 import time
-from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, Dict, Iterator, Optional
 
 import requests
 import uvicorn
@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException
 
 from .executor import execute_python_script
 from .llm_backend import LLMBackend
-from .mcp_server import build_mcp_server, detect_gpu_name
+from .mcp_server import build_mcp_server, detect_accelerator, detect_gpu_name
 from .tunnel import TunnelProcess
 from .worker_config import WorkerSettings
 
@@ -34,20 +34,76 @@ logging.basicConfig(
 logger = logging.getLogger("worker.main")
 
 
+class BearerAuthASGIMiddleware:
+    """Protect mounted ASGI sub-apps (such as /mcp) with Bearer WORKER_TOKEN auth."""
+
+    def __init__(self, app: Any, expected_token: str) -> None:
+        self.app = app
+        self.expected_token = expected_token
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers", [])
+            }
+            auth = headers.get("authorization", "")
+            provided = auth.split(" ", 1)[1].strip() if auth.lower().startswith("bearer ") else ""
+            if not provided or not hmac.compare_digest(provided, self.expected_token):
+                body = b'{"detail":"Invalid or missing bearer token"}'
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                            (b"www-authenticate", b"Bearer"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
 class WorkerRuntime:
     def __init__(self, settings: WorkerSettings) -> None:
         self.settings = settings
         self.llm = LLMBackend(settings)
         self.tunnel = TunnelProcess(settings)
         self.gpu_name = detect_gpu_name()
-        self.accelerator = "gpu" if ("cuda" not in self.gpu_name.lower() and self.gpu_name not in {"unknown", "CPU (no CUDA)"}) else "cpu"
+        self.accelerator = detect_accelerator()
         self.tunnel_url: Optional[str] = None
         self.last_activity = time.time()
+        self._active_jobs = 0
+        self._activity_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.headers = {"Authorization": f"Bearer {settings.worker_token}"}
 
     def touch(self) -> None:
-        self.last_activity = time.time()
+        with self._activity_lock:
+            self.last_activity = time.time()
+
+    @contextmanager
+    def activity_scope(self) -> Iterator[None]:
+        """Track an active job so the idle watchdog never kills work mid-run."""
+        with self._activity_lock:
+            self._active_jobs += 1
+            self.last_activity = time.time()
+        try:
+            yield
+        finally:
+            with self._activity_lock:
+                self._active_jobs = max(0, self._active_jobs - 1)
+                self.last_activity = time.time()
+
+    def is_idle_expired(self, now: Optional[float] = None) -> bool:
+        current = time.time() if now is None else now
+        with self._activity_lock:
+            if self._active_jobs > 0:
+                return False
+            return (current - self.last_activity) >= self.settings.idle_shutdown_s
 
     def capabilities(self) -> list[str]:
         caps = ["serverless"]
@@ -65,7 +121,7 @@ class WorkerRuntime:
             raise HTTPException(status_code=401, detail="Invalid bearer token")
 
     def build_local_app(self) -> FastAPI:
-        mcp_server = build_mcp_server()
+        mcp_server = build_mcp_server(activity_scope=self.activity_scope)
         mcp_app = mcp_server.streamable_http_app() if mcp_server is not None else None  # type: ignore[attr-defined]
 
         @asynccontextmanager
@@ -85,15 +141,15 @@ class WorkerRuntime:
         @app.post("/chat")
         def chat(payload: Dict[str, Any], authorization: Optional[str] = Header(default=None)):
             self.verify_worker_auth(authorization)
-            self.touch()
-            result = self.llm.chat(payload)
-            self.touch()
+            with self.activity_scope():
+                result = self.llm.chat(payload)
             if not result.get("ok"):
                 raise HTTPException(status_code=400, detail=result.get("error", "Chat error"))
             return result
 
         if mcp_app is not None:
-            app.mount("/mcp", mcp_app)  # type: ignore[arg-type]
+            protected_mcp = BearerAuthASGIMiddleware(mcp_app, self.settings.worker_token)
+            app.mount("/mcp", protected_mcp)  # type: ignore[arg-type]
         else:
 
             @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
@@ -130,9 +186,11 @@ class WorkerRuntime:
 
     def idle_watchdog_loop(self) -> None:
         while not self.stop_event.is_set():
-            idle_for = time.time() - self.last_activity
-            if idle_for >= self.settings.idle_shutdown_s:
-                logger.info("Idle for %.0fs (>= %ss). Shutting down GPU worker.", idle_for, self.settings.idle_shutdown_s)
+            if self.is_idle_expired():
+                logger.info(
+                    "Idle for >= %ss with no active jobs. Shutting down GPU worker.",
+                    self.settings.idle_shutdown_s,
+                )
                 self.request_exit()
                 return
             self.stop_event.wait(5)
@@ -159,22 +217,21 @@ class WorkerRuntime:
                 if not job:
                     continue
 
-                self.touch()
                 logger.info("Running serverless job %s", job["job_id"])
-                result = execute_python_script(
-                    job_id=job["job_id"],
-                    script=job["script"],
-                    timeout_s=job.get("timeout", 300),
-                    extra_env=job.get("env"),
-                    max_output_bytes=self.settings.max_output_bytes,
-                )
-                requests.post(
-                    f"{self.settings.gateway_url}/internal/result",
-                    json=result,
-                    headers=self.headers,
-                    timeout=15,
-                )
-                self.touch()
+                with self.activity_scope():
+                    result = execute_python_script(
+                        job_id=job["job_id"],
+                        script=job["script"],
+                        timeout_s=job.get("timeout", 300),
+                        extra_env=job.get("env"),
+                        max_output_bytes=self.settings.max_output_bytes,
+                    )
+                    requests.post(
+                        f"{self.settings.gateway_url}/internal/result",
+                        json=result,
+                        headers=self.headers,
+                        timeout=15,
+                    )
             except Exception as exc:
                 logger.warning("Job poll loop error: %s", exc)
                 time.sleep(2)

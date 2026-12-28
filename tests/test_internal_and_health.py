@@ -11,7 +11,7 @@ async def test_register_status_and_shutdown_signal(client, api_headers, worker_h
         "/internal/register",
         headers=worker_headers,
         json={
-            "tunnel_url": "https://demo.trycloudflare.com",
+            "tunnel_url": "https://demo-1-2-3.run.pinggy-free.link",
             "gpu_name": "Tesla T4",
             "capabilities": ["serverless", "chat", "mcp"],
         },
@@ -25,7 +25,7 @@ async def test_register_status_and_shutdown_signal(client, api_headers, worker_h
     assert body["worker_online"] is True
     assert body["state"] == "online"
     assert body["gpu_name"] == "Tesla T4"
-    assert body["tunnel_url"] == "https://demo.trycloudflare.com"
+    assert body["tunnel_url"] == "https://demo-1-2-3.run.pinggy-free.link"
 
     sd = await client.post("/shutdown", headers=api_headers)
     assert sd.status_code == 200

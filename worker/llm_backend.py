@@ -55,23 +55,35 @@ class LLMBackend:
         if not messages:
             return {"ok": False, "error": "Provide either 'prompt' or 'messages'."}
 
-        max_tokens = int(payload.get("max_tokens", 512))
-        temperature = float(payload.get("temperature", 0.2))
+        try:
+            max_tokens = max(1, min(int(payload.get("max_tokens", 512)), 4096))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "'max_tokens' must be an integer between 1 and 4096."}
+        try:
+            temperature = max(0.0, min(float(payload.get("temperature", 0.2)), 2.0))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "'temperature' must be a number between 0.0 and 2.0."}
 
         if backend == "ollama":
             model = payload.get("model") or self.settings.llm_model
-            resp = requests.post(
-                f"{self.settings.ollama_url}/api/chat",
-                json={
-                    "model": model,
-                    "messages": messages,
-                    "stream": False,
-                    "options": {"num_predict": max_tokens, "temperature": temperature},
-                },
-                timeout=240,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            try:
+                resp = requests.post(
+                    f"{self.settings.ollama_url}/api/chat",
+                    json={
+                        "model": model,
+                        "messages": messages,
+                        "stream": False,
+                        "options": {"num_predict": max_tokens, "temperature": temperature},
+                    },
+                    timeout=240,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except requests.RequestException as exc:
+                logger.error("Ollama request failed: %s", exc)
+                return {"ok": False, "error": "Ollama backend request failed."}
+            except ValueError:
+                return {"ok": False, "error": "Ollama backend returned invalid JSON."}
             return {
                 "ok": True,
                 "backend": "ollama",
@@ -80,14 +92,19 @@ class LLMBackend:
                 "raw": data,
             }
 
-        if self._pipeline is None:
-            self.load()
-        outputs = self._pipeline(
-            messages,
-            max_new_tokens=max_tokens,
-            temperature=temperature,
-            do_sample=temperature > 0,
-        )
+        try:
+            if self._pipeline is None:
+                self.load()
+            outputs = self._pipeline(
+                messages,
+                max_new_tokens=max_tokens,
+                temperature=temperature,
+                do_sample=temperature > 0,
+            )
+        except Exception as exc:
+            logger.error("Transformers inference failed: %s", exc)
+            return {"ok": False, "error": "Model inference failed."}
+
         generated = outputs[0].get("generated_text", "")
         if isinstance(generated, list) and generated:
             content = generated[-1].get("content", "")

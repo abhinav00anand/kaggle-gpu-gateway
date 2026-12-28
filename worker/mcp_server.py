@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Optional
+from contextlib import nullcontext
+from typing import Callable, ContextManager, Optional
 
 from .executor import execute_python_script
 
 logger = logging.getLogger("worker.mcp")
+
+
+def detect_accelerator() -> str:
+    """Return 'gpu' when CUDA is available, otherwise 'cpu'."""
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        return "gpu" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
 
 
 def detect_gpu_name() -> str:
@@ -46,7 +57,9 @@ def _ensure_mcp_installed() -> bool:
     return True
 
 
-def build_mcp_server() -> Optional[object]:
+def build_mcp_server(
+    activity_scope: Optional[Callable[[], ContextManager[None]]] = None,
+) -> Optional[object]:
     """Return a configured FastMCP server instance if `mcp<2` is available."""
     if not _ensure_mcp_installed():
         logger.info("`mcp` package unavailable; /mcp route will return 501.")
@@ -94,10 +107,12 @@ def build_mcp_server() -> Optional[object]:
     @mcp.tool()
     def run_python(script: str, timeout_s: int = 120) -> dict:
         """Execute a Python snippet on the Kaggle GPU worker."""
-        return execute_python_script(
-            job_id=f"mcp_{uuid.uuid4().hex[:8]}",
-            script=script,
-            timeout_s=min(max(timeout_s, 5), 300),
-        )
+        ctx = activity_scope() if activity_scope is not None else nullcontext()
+        with ctx:
+            return execute_python_script(
+                job_id=f"mcp_{uuid.uuid4().hex[:8]}",
+                script=script,
+                timeout_s=min(max(timeout_s, 5), 300),
+            )
 
     return mcp

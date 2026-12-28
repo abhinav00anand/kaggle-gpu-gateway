@@ -54,12 +54,30 @@ async def test_serverless_sync_roundtrip(client, api_headers, worker_headers):
 
 
 @pytest.mark.asyncio
-async def test_serverless_timeout_returns_504(client, app, api_headers):
-    # Override max check by passing minimum allowed 10s? Use direct waiter short test instead.
-    app.state.settings = app.state.settings
+async def test_serverless_rejects_timeout_above_max(client, api_headers):
     resp = await client.post(
         "/serverless",
         headers=api_headers,
         json={"script": "print(1)", "timeout": 301},
     )
     assert resp.status_code == 422  # Pydantic enforces <= 300s
+
+
+@pytest.mark.asyncio
+async def test_serverless_timeout_returns_504(client, api_headers, monkeypatch):
+    real_wait_for = asyncio.wait_for
+
+    async def fast_timeout(awaitable, timeout):
+        # Immediately cancel the underlying waiter to simulate a timeout quickly
+        return await real_wait_for(awaitable, timeout=0.01)
+
+    monkeypatch.setattr("gateway.routes.serverless.asyncio.wait_for", fast_timeout)
+    resp = await client.post(
+        "/serverless",
+        headers=api_headers,
+        json={"script": "import time; time.sleep(5)", "timeout": 10},
+    )
+    assert resp.status_code == 504
+    data = resp.json()
+    assert data["ok"] is False
+    assert "job_id" in data

@@ -13,9 +13,15 @@ from .models import ComputeDevice, JobResult, JobSubmission, WorkerState
 class GatewayState:
     """Tracks the Kaggle GPU worker status, pending jobs, and recent results."""
 
-    def __init__(self, heartbeat_ttl_s: int = 45, history_limit: int = 100) -> None:
+    def __init__(
+        self,
+        heartbeat_ttl_s: int = 45,
+        history_limit: int = 100,
+        boot_cooldown_s: int = 180,
+    ) -> None:
         self.heartbeat_ttl_s = heartbeat_ttl_s
         self.history_limit = history_limit
+        self.boot_cooldown_s = boot_cooldown_s
 
         self.tunnel_url: Optional[str] = None
         self.gpu_name: Optional[str] = None
@@ -40,7 +46,7 @@ class GatewayState:
         current = time.time() if now is None else now
         if self.is_worker_online(current):
             return WorkerState.SHUTTING_DOWN if self.shutdown_requested else WorkerState.ONLINE
-        if self.last_boot_push > 0 and (current - self.last_boot_push) < 240:
+        if self.last_boot_push > 0 and (current - self.last_boot_push) < self.boot_cooldown_s:
             return WorkerState.BOOTING
         return WorkerState.OFFLINE
 
