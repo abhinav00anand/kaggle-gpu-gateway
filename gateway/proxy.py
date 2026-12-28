@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 
 import httpx
 from fastapi import HTTPException, Request, status
 from fastapi.responses import Response
+
+from .models import validate_tunnel_url
+
+logger = logging.getLogger("gateway.proxy")
 
 _HOP_BY_HOP_HEADERS = {
     "host",
@@ -54,7 +59,16 @@ async def proxy_request_to_worker(
 ) -> Response:
     """Forward an incoming HTTP request to the worker's tunnel URL."""
     base_url = await wait_for_worker_tunnel(request, wait_boot_s)
-    target = f"{base_url.rstrip('/')}/{path.lstrip('/')}"
+    try:
+        safe_base_url = validate_tunnel_url(base_url)
+    except ValueError as exc:
+        logger.warning("Refusing to proxy to invalid tunnel_url: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Registered worker tunnel URL is invalid.",
+        ) from exc
+
+    target = f"{safe_base_url}/{path.lstrip('/')}"
     if request.url.query:
         target = f"{target}?{request.url.query}"
 
@@ -81,9 +95,10 @@ async def proxy_request_to_worker(
             detail="Upstream GPU worker timed out handling the request",
         ) from exc
     except httpx.HTTPError as exc:
+        logger.error("Upstream worker tunnel request failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to reach GPU worker tunnel: {exc}",
+            detail="Failed to reach GPU worker tunnel.",
         ) from exc
 
     passthrough_headers = {}

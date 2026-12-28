@@ -20,6 +20,59 @@ def _truncate_text(text: str, max_bytes: int) -> tuple[str, bool]:
     return head + marker, True
 
 
+_SAFE_ENV_ALLOWLIST = {
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "CUDA_VISIBLE_DEVICES",
+    "NVIDIA_VISIBLE_DEVICES",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "PATHEXT",
+}
+
+_BLOCKED_ENV_PREFIXES = ("LD_", "PYTHON", "KAGGLE_")
+_BLOCKED_ENV_NAMES = {
+    "WORKER_TOKEN",
+    "PINGGY_TOKEN",
+    "GATEWAY_URL",
+    "PATH",
+    "HOME",
+    "USER",
+    "SHELL",
+    "ENV",
+    "BASH_ENV",
+}
+
+
+def _build_subprocess_env(extra_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Construct a minimal allowlisted environment for executed scripts."""
+    env: Dict[str, str] = {}
+    for key in _SAFE_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+
+    if extra_env:
+        for raw_key, value in extra_env.items():
+            key = str(raw_key).strip()
+            upper = key.upper()
+            if not key or upper in _BLOCKED_ENV_NAMES or upper.startswith(_BLOCKED_ENV_PREFIXES):
+                continue
+            env[key] = str(value)
+    return env
+
+
 def execute_python_script(
     *,
     job_id: str,
@@ -31,15 +84,7 @@ def execute_python_script(
     """Run a submitted Python script in a fresh subprocess and return structured output."""
     start = time.monotonic()
     temp_path: Optional[str] = None
-    env = os.environ.copy()
-    # Prevent submitted scripts from accidentally inheriting gateway control secrets
-    env.pop("WORKER_TOKEN", None)
-    env.pop("PINGGY_TOKEN", None)
-    if extra_env:
-        for key, value in extra_env.items():
-            if key in {"WORKER_TOKEN", "PINGGY_TOKEN", "PATH", "PYTHONPATH"}:
-                continue
-            env[str(key)] = str(value)
+    env = _build_subprocess_env(extra_env)
 
     try:
         with tempfile.NamedTemporaryFile(

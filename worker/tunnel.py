@@ -7,10 +7,12 @@ binary download is required.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
+import threading
 import time
-from typing import Optional
+from typing import IO, Optional
 
 from .worker_config import WorkerSettings
 
@@ -43,22 +45,33 @@ class TunnelProcess:
         target = self.settings.pinggy_host
         if self.settings.pinggy_token:
             target = f"{self.settings.pinggy_token}@{target}"
-        return [
+        strict_mode = os.environ.get("PINGGY_STRICT_HOST_KEY_CHECKING", "accept-new").strip() or "accept-new"
+        known_hosts = os.environ.get("PINGGY_KNOWN_HOSTS", "").strip()
+        cmd = [
             self.settings.ssh_bin,
             "-T",
             "-p",
             "443",
             "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
+            f"StrictHostKeyChecking={strict_mode}",
             "-o",
             "ServerAliveInterval=30",
             "-o",
             "ExitOnForwardFailure=yes",
-            "-R0:127.0.0.1:" + str(self.settings.local_port),
-            target,
         ]
+        if known_hosts:
+            cmd.extend(["-o", f"UserKnownHostsFile={known_hosts}"])
+        cmd.extend(["-R0:127.0.0.1:" + str(self.settings.local_port), target])
+        return cmd
+
+    @staticmethod
+    def _drain_stream(stream: IO[str]) -> None:
+        """Continuously drain SSH stdout so the OS pipe buffer never deadlocks."""
+        try:
+            for _ in stream:
+                pass
+        except Exception:
+            pass
 
     def start(self) -> Optional[str]:
         if not self.settings.enable_tunnel:
@@ -95,9 +108,15 @@ class TunnelProcess:
             if url:
                 self.public_url = url
                 logger.info("Started Pinggy tunnel: %s", self.public_url)
+                threading.Thread(
+                    target=self._drain_stream,
+                    args=(self.proc.stdout,),
+                    daemon=True,
+                ).start()
                 return self.public_url
 
         logger.warning("Timed out waiting for Pinggy tunnel URL.")
+        self.stop()
         return None
 
     def stop(self) -> None:

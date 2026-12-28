@@ -95,6 +95,9 @@ def write_kernel_bundle(
         )
     title = cleaned_id.split("/", 1)[1].strip() or "gpu-worker"
 
+    if default_worker_token and not is_private:
+        raise ValueError("Refusing to inject WORKER_TOKEN into a non-private kernel")
+
     kernel_dir.mkdir(parents=True, exist_ok=True)
     script_path = kernel_dir / "kaggle_worker.py"
     metadata_path = kernel_dir / "kernel-metadata.json"
@@ -107,6 +110,11 @@ def write_kernel_bundle(
         ),
         encoding="utf-8",
     )
+    if default_worker_token:
+        try:
+            os.chmod(script_path, 0o600)
+        except OSError:
+            pass
     metadata: dict = {
         "id": cleaned_id,
         "title": title,

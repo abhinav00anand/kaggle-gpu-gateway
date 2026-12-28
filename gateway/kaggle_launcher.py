@@ -38,14 +38,15 @@ class KaggleLauncher:
             try:
                 from scripts.build_kaggle_kernel import write_kernel_bundle
 
+                inject = self.settings.inject_worker_secrets
                 write_kernel_bundle(
                     kernel_dir,
                     self.settings.kaggle_kernel_id,
                     enable_gpu=enable_gpu,
                     is_private=True,
                     machine_shape=resolved_shape,
-                    default_gateway_url=self.settings.public_url,
-                    default_worker_token=self.settings.worker_token,
+                    default_gateway_url=self.settings.public_url if inject else "",
+                    default_worker_token=self.settings.worker_token if inject else "",
                 )
                 logger.info(
                     "Prepared Kaggle kernel bundle at %s (id=%s, enable_gpu=%s, machine_shape=%s)",
@@ -55,9 +56,10 @@ class KaggleLauncher:
                     resolved_shape,
                 )
             except Exception as exc:
+                logger.exception("Failed to auto-build Kaggle kernel bundle: %s", exc)
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Failed to auto-build Kaggle kernel bundle: {exc}",
+                    detail="Failed to prepare Kaggle kernel bundle; check gateway logs.",
                 ) from exc
         elif metadata.is_file():
             data = json.loads(metadata.read_text(encoding="utf-8"))
@@ -126,14 +128,22 @@ class KaggleLauncher:
                 self.state.clear_boot_push()
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Kaggle CLI not found: {self.settings.kaggle_cli!r}",
+                    detail="Kaggle CLI is not available on the gateway host.",
                 ) from exc
             except asyncio.TimeoutError as exc:
                 self.state.clear_boot_push()
                 raise HTTPException(
                     status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                    detail="Timed out invoking Kaggle CLI to boot GPU worker",
+                    detail="Timed out invoking Kaggle CLI to boot GPU worker.",
                 ) from exc
+            finally:
+                if self.settings.kaggle_kernel_id and self.settings.inject_worker_secrets:
+                    pushed_script = kernel_dir / "kaggle_worker.py"
+                    if pushed_script.is_file():
+                        try:
+                            pushed_script.unlink()
+                        except OSError:
+                            pass
 
             stdout = stdout_b.decode("utf-8", errors="replace").strip()
             stderr = stderr_b.decode("utf-8", errors="replace").strip()
@@ -142,7 +152,7 @@ class KaggleLauncher:
                 logger.error("Kaggle kernel push failed (rc=%s): %s %s", proc.returncode, stderr, stdout)
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Kaggle push failed: {stderr or stdout or 'unknown error'}",
+                    detail="Kaggle kernel push failed; check gateway logs for details.",
                 )
 
             logger.info("Kaggle kernel push succeeded: %s", stdout or "ok")

@@ -44,6 +44,7 @@ class GatewaySettings:
     poll_wait_s: int = 20
     completed_history_limit: int = 100
     auto_boot_enabled: bool = True
+    inject_worker_secrets: bool = True
     log_level: str = "INFO"
 
     def validate(self) -> None:
@@ -84,6 +85,7 @@ class GatewaySettings:
             poll_wait_s=_env_int("POLL_WAIT_S", 20, minimum=1),
             completed_history_limit=_env_int("COMPLETED_HISTORY_LIMIT", 100, minimum=10),
             auto_boot_enabled=_env_bool("AUTO_BOOT_ENABLED", True),
+            inject_worker_secrets=_env_bool("INJECT_WORKER_SECRETS", True),
             log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
         )
         settings.validate()
