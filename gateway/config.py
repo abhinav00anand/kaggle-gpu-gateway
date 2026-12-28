@@ -43,6 +43,7 @@ class GatewaySettings:
     mcp_boot_wait_s: int = 45
     poll_wait_s: int = 20
     completed_history_limit: int = 100
+    max_proxy_body_bytes: int = 10 * 1024 * 1024
     auto_boot_enabled: bool = True
     inject_worker_secrets: bool = True
     log_level: str = "INFO"
@@ -84,6 +85,7 @@ class GatewaySettings:
             mcp_boot_wait_s=_env_int("MCP_BOOT_WAIT_S", 45, minimum=5),
             poll_wait_s=_env_int("POLL_WAIT_S", 20, minimum=1),
             completed_history_limit=_env_int("COMPLETED_HISTORY_LIMIT", 100, minimum=10),
+            max_proxy_body_bytes=_env_int("MAX_PROXY_BODY_BYTES", 10 * 1024 * 1024, minimum=1024),
             auto_boot_enabled=_env_bool("AUTO_BOOT_ENABLED", True),
             inject_worker_secrets=_env_bool("INJECT_WORKER_SECRETS", True),
             log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",

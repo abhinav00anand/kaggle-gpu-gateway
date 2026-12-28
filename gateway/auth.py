@@ -21,7 +21,9 @@ def _extract_bearer_token(authorization: Optional[str]) -> Optional[str]:
 def verify_token(authorization: Optional[str], expected: str) -> None:
     """Raise HTTP 401 unless Authorization contains a matching Bearer token."""
     provided = _extract_bearer_token(authorization)
-    if not provided or not hmac.compare_digest(provided, expected):
+    if not provided or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing bearer token",

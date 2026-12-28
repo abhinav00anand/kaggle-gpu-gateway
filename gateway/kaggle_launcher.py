@@ -5,16 +5,34 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import tempfile
 import time
 from pathlib import Path
 
 from fastapi import HTTPException, status
 
 from .config import GatewaySettings
-from .models import ComputeDevice, WorkerState
+from .models import ComputeDevice, WorkerState, validate_machine_shape
 from .state import GatewayState
 
 logger = logging.getLogger("gateway.launcher")
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    """Write JSON atomically using a temporary file in the same directory."""
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".meta_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class KaggleLauncher:
@@ -32,7 +50,8 @@ class KaggleLauncher:
         kernel_dir = self.settings.kernel_dir
         metadata = kernel_dir / "kernel-metadata.json"
         enable_gpu = accelerator == ComputeDevice.GPU
-        resolved_shape = (machine_shape or "NvidiaTeslaT4").strip() if enable_gpu else None
+        validated_shape = validate_machine_shape(machine_shape) if enable_gpu else None
+        resolved_shape = (validated_shape or "NvidiaTeslaT4") if enable_gpu else None
 
         if self.settings.kaggle_kernel_id:
             try:
@@ -62,7 +81,15 @@ class KaggleLauncher:
                     detail="Failed to prepare Kaggle kernel bundle; check gateway logs.",
                 ) from exc
         elif metadata.is_file():
-            data = json.loads(metadata.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(metadata.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.error("Corrupted or unreadable kernel metadata at %s: %s", metadata, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Existing kernel-metadata.json is invalid; check gateway logs.",
+                ) from exc
+
             changed = False
             if bool(data.get("enable_gpu")) != enable_gpu:
                 data["enable_gpu"] = enable_gpu
@@ -74,7 +101,7 @@ class KaggleLauncher:
                 data.pop("machine_shape", None)
                 changed = True
             if changed:
-                metadata.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                _atomic_write_json(metadata, data)
 
         if not metadata.is_file():
             raise HTTPException(
@@ -86,14 +113,42 @@ class KaggleLauncher:
             )
         return kernel_dir
 
+    def _check_online_compatibility(
+        self,
+        accelerator: ComputeDevice,
+        strict_accelerator: bool,
+    ) -> WorkerState:
+        if self.state.shutdown_requested:
+            if strict_accelerator:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Worker is currently shutting down. Retry shortly.",
+                )
+            return WorkerState.SHUTTING_DOWN
+        if (
+            strict_accelerator
+            and self.state.accelerator is not None
+            and self.state.accelerator != accelerator
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Worker is currently online on '{self.state.accelerator.value}', "
+                    f"not '{accelerator.value}'. Call POST /shutdown first."
+                ),
+            )
+        return WorkerState.ONLINE
+
     async def ensure_worker_booting(
         self,
         accelerator: ComputeDevice = ComputeDevice.GPU,
         machine_shape: str | None = None,
+        *,
+        strict_accelerator: bool = False,
     ) -> WorkerState:
         """Return ONLINE if worker is live, or push kernel once per cooldown."""
         if self.state.is_worker_online():
-            return WorkerState.SHUTTING_DOWN if self.state.shutdown_requested else WorkerState.ONLINE
+            return self._check_online_compatibility(accelerator, strict_accelerator)
 
         if not self.settings.auto_boot_enabled:
             logger.info("Auto-boot disabled; leaving worker in current state.")
@@ -101,7 +156,7 @@ class KaggleLauncher:
 
         async with self.state.boot_lock:
             if self.state.is_worker_online():
-                return WorkerState.SHUTTING_DOWN if self.state.shutdown_requested else WorkerState.ONLINE
+                return self._check_online_compatibility(accelerator, strict_accelerator)
 
             now = time.time()
             elapsed = now - self.state.last_boot_push
@@ -109,7 +164,9 @@ class KaggleLauncher:
                 logger.debug("Skipping kernel push; cooldown active (%.1fs elapsed).", elapsed)
                 return WorkerState.BOOTING
 
-            kernel_dir = self._prepare_kernel_dir(accelerator, machine_shape=machine_shape)
+            kernel_dir = await asyncio.to_thread(
+                self._prepare_kernel_dir, accelerator, machine_shape
+            )
             self.state.mark_boot_pushed(now, accelerator=accelerator)
             logger.info("Pushing Kaggle kernel from %s (accelerator=%s)", kernel_dir, accelerator.value)
 

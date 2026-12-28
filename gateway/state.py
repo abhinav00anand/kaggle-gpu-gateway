@@ -24,6 +24,8 @@ class GatewayState:
         self.boot_cooldown_s = boot_cooldown_s
 
         self.tunnel_url: Optional[str] = None
+        self.tunnel_enabled: Optional[bool] = None
+        self.worker_id: Optional[str] = None
         self.gpu_name: Optional[str] = None
         self.accelerator: Optional[ComputeDevice] = None
         self.capabilities: list[str] = []
@@ -34,6 +36,7 @@ class GatewayState:
         self.boot_lock = asyncio.Lock()
         self.job_queue: asyncio.Queue[JobSubmission] = asyncio.Queue()
         self.job_waiters: Dict[str, asyncio.Future[JobResult]] = {}
+        self.cancelled_jobs: set[str] = set()
         self.completed_jobs: "OrderedDict[str, JobResult]" = OrderedDict()
 
     def is_worker_online(self, now: Optional[float] = None) -> bool:
@@ -54,15 +57,29 @@ class GatewayState:
         self,
         *,
         tunnel_url: Optional[str] = None,
+        tunnel_enabled: Optional[bool] = None,
+        worker_id: Optional[str] = None,
         gpu_name: Optional[str] = None,
         accelerator: Optional[ComputeDevice] = None,
         capabilities: Optional[list[str]] = None,
         now: Optional[float] = None,
     ) -> None:
-        self.last_heartbeat = time.time() if now is None else now
+        current = time.time() if now is None else now
+        was_online = self.is_worker_online(current)
+        # Clear stale shutdown flags when a brand-new worker connects
+        if worker_id and worker_id != self.worker_id:
+            if not was_online or self.shutdown_requested:
+                self.shutdown_requested = False
+            self.worker_id = worker_id
+        elif not was_online and self.shutdown_requested:
+            self.shutdown_requested = False
+
+        self.last_heartbeat = current
         if tunnel_url is not None:
             cleaned = tunnel_url.strip().rstrip("/")
             self.tunnel_url = cleaned or None
+        if tunnel_enabled is not None:
+            self.tunnel_enabled = tunnel_enabled
         if gpu_name is not None:
             self.gpu_name = gpu_name.strip() or None
         if accelerator is not None:
@@ -78,6 +95,8 @@ class GatewayState:
         self.last_boot_push = time.time() if now is None else now
         self.shutdown_requested = False
         self.tunnel_url = None
+        self.tunnel_enabled = None
+        self.worker_id = None
         self.gpu_name = None
         self.capabilities = []
         if accelerator is not None:
@@ -88,6 +107,8 @@ class GatewayState:
 
     def request_shutdown(self) -> None:
         self.shutdown_requested = True
+        # Allow immediate /wake after the dying worker goes offline
+        self.last_boot_push = 0.0
 
     def create_waiter(self, job_id: str) -> asyncio.Future[JobResult]:
         loop = asyncio.get_running_loop()
@@ -97,6 +118,21 @@ class GatewayState:
 
     def drop_waiter(self, job_id: str) -> None:
         self.job_waiters.pop(job_id, None)
+
+    def cancel_job(self, job_id: str) -> None:
+        self.cancelled_jobs.add(job_id)
+        self.job_waiters.pop(job_id, None)
+        if len(self.cancelled_jobs) > self.history_limit * 4:
+            self.cancelled_jobs.clear()
+
+    def is_job_cancelled(self, job_id: str) -> bool:
+        return job_id in self.cancelled_jobs
+
+    def consume_cancelled(self, job_id: str) -> bool:
+        if job_id in self.cancelled_jobs:
+            self.cancelled_jobs.discard(job_id)
+            return True
+        return False
 
     def store_result(self, result: JobResult) -> None:
         stamped = result.model_copy(update={"finished_at": time.time()})

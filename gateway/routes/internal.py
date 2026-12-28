@@ -26,13 +26,16 @@ async def register_worker(payload: WorkerRegisterRequest, request: Request) -> W
     was_online = state.is_worker_online()
     state.record_worker_heartbeat(
         tunnel_url=payload.tunnel_url,
+        tunnel_enabled=payload.tunnel_enabled,
+        worker_id=payload.worker_id,
         gpu_name=payload.gpu_name,
         accelerator=payload.accelerator,
         capabilities=payload.capabilities,
     )
     if not was_online:
         logger.info(
-            "GPU worker came online (gpu=%s, tunnel=%s, capabilities=%s)",
+            "GPU worker came online (id=%s, gpu=%s, tunnel=%s, capabilities=%s)",
+            state.worker_id,
             state.gpu_name,
             state.tunnel_url,
             state.capabilities,
@@ -42,7 +45,7 @@ async def register_worker(payload: WorkerRegisterRequest, request: Request) -> W
 
 @router.get("/next-job", response_model=NextJobResponse)
 async def next_job(request: Request) -> NextJobResponse:
-    """Long-poll for the next queued /serverless job."""
+    """Long-poll for the next non-cancelled queued /serverless job."""
     settings = request.app.state.settings
     state = request.app.state.gateway_state
     state.record_worker_heartbeat()
@@ -50,12 +53,23 @@ async def next_job(request: Request) -> NextJobResponse:
     if state.shutdown_requested:
         return NextJobResponse(job=None, should_shutdown=True)
 
-    try:
-        job = await asyncio.wait_for(state.job_queue.get(), timeout=settings.poll_wait_s)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.poll_wait_s
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return NextJobResponse(job=None, should_shutdown=state.shutdown_requested)
+        try:
+            job = await asyncio.wait_for(state.job_queue.get(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return NextJobResponse(job=None, should_shutdown=state.shutdown_requested)
+
+        if state.consume_cancelled(job.job_id):
+            logger.info("Skipping cancelled/timed-out job %s", job.job_id)
+            continue
+
         logger.info("Dispatched job %s to GPU worker", job.job_id)
         return NextJobResponse(job=job, should_shutdown=state.shutdown_requested)
-    except asyncio.TimeoutError:
-        return NextJobResponse(job=None, should_shutdown=state.shutdown_requested)
 
 
 @router.post("/result", response_model=WorkerHeartbeatResponse)

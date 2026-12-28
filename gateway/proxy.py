@@ -8,11 +8,18 @@ import time
 
 import httpx
 from fastapi import HTTPException, Request, status
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 from .models import validate_tunnel_url
 
 logger = logging.getLogger("gateway.proxy")
+
+_PASSTHROUGH_RESPONSE_HEADERS = {
+    "mcp-session-id",
+    "cache-control",
+    "www-authenticate",
+    "x-accel-buffering",
+}
 
 _HOP_BY_HOP_HEADERS = {
     "host",
@@ -38,8 +45,14 @@ async def wait_for_worker_tunnel(request: Request, wait_timeout_s: int) -> str:
     deadline = time.time() + wait_timeout_s
 
     while True:
-        if state.is_worker_online() and state.tunnel_url:
-            return state.tunnel_url
+        if state.is_worker_online():
+            if state.tunnel_url:
+                return state.tunnel_url
+            if state.tunnel_enabled is False:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Worker is online with ENABLE_TUNNEL=false; /chat and /mcp are unavailable.",
+                )
         if time.time() >= deadline:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -51,13 +64,47 @@ async def wait_for_worker_tunnel(request: Request, wait_timeout_s: int) -> str:
         await asyncio.sleep(1.5)
 
 
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Read request body without exceeding `max_bytes` (prevents OOM on small hosts)."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Request body exceeds limit of {max_bytes} bytes.",
+                )
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Request body exceeds limit of {max_bytes} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _extract_passthrough_headers(headers: httpx.Headers) -> dict[str, str]:
+    return {
+        k: v for k, v in headers.items() if k.lower() in _PASSTHROUGH_RESPONSE_HEADERS
+    }
+
+
 async def proxy_request_to_worker(
     request: Request,
     path: str,
     wait_boot_s: int,
     request_timeout_s: float = 300.0,
 ) -> Response:
-    """Forward an incoming HTTP request to the worker's tunnel URL."""
+    """Forward an incoming HTTP request to the worker's tunnel URL (SSE-safe)."""
+    settings = request.app.state.settings
+    body = await _read_bounded_body(request, settings.max_proxy_body_bytes)
     base_url = await wait_for_worker_tunnel(request, wait_boot_s)
     try:
         safe_base_url = validate_tunnel_url(base_url)
@@ -72,23 +119,23 @@ async def proxy_request_to_worker(
     if request.url.query:
         target = f"{target}?{request.url.query}"
 
-    body = await request.body()
     headers = {
         k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
     }
-    headers["Authorization"] = f"Bearer {request.app.state.settings.worker_token}"
+    headers["Authorization"] = f"Bearer {settings.worker_token}"
     # Skip Pinggy free-tier browser interstitial screen for API/MCP clients
     headers["X-Pinggy-No-Screen"] = "true"
 
     client: httpx.AsyncClient = request.app.state.http_client
+    req = client.build_request(
+        method=request.method,
+        url=target,
+        content=body,
+        headers=headers,
+        timeout=request_timeout_s,
+    )
     try:
-        upstream = await client.request(
-            method=request.method,
-            url=target,
-            content=body,
-            headers=headers,
-            timeout=request_timeout_s,
-        )
+        upstream = await client.send(req, stream=True)
     except httpx.TimeoutException as exc:
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
@@ -101,13 +148,33 @@ async def proxy_request_to_worker(
             detail="Failed to reach GPU worker tunnel.",
         ) from exc
 
-    passthrough_headers = {}
-    if "mcp-session-id" in upstream.headers:
-        passthrough_headers["mcp-session-id"] = upstream.headers["mcp-session-id"]
+    content_type = upstream.headers.get("content-type", "")
+    passthrough_headers = _extract_passthrough_headers(upstream.headers)
+
+    # Stream SSE responses directly so MCP event streams don't buffer until timeout
+    if "text/event-stream" in content_type.lower():
+        async def stream_body():
+            try:
+                async for chunk in upstream.aiter_raw():
+                    yield chunk
+            finally:
+                await upstream.aclose()
+
+        return StreamingResponse(
+            stream_body(),
+            status_code=upstream.status_code,
+            media_type=content_type,
+            headers=passthrough_headers,
+        )
+
+    try:
+        content = await upstream.aread()
+    finally:
+        await upstream.aclose()
 
     return Response(
-        content=upstream.content,
+        content=content,
         status_code=upstream.status_code,
-        media_type=upstream.headers.get("content-type"),
+        media_type=content_type or None,
         headers=passthrough_headers,
     )

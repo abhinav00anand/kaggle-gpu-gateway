@@ -46,6 +46,24 @@ def validate_tunnel_url(url: str) -> str:
     return cleaned
 
 
+ALLOWED_MACHINE_SHAPES = {
+    "NvidiaTeslaT4",
+    "NvidiaL4",
+    "TpuV5E8",
+}
+
+
+def validate_machine_shape(value: Optional[str]) -> Optional[str]:
+    """Validate optional Kaggle machine_shape against known accelerators."""
+    if value is None or not value.strip():
+        return None
+    cleaned = value.strip()
+    if cleaned not in ALLOWED_MACHINE_SHAPES:
+        allowed = ", ".join(sorted(ALLOWED_MACHINE_SHAPES))
+        raise ValueError(f"Invalid machine_shape {cleaned!r}. Allowed: {allowed}")
+    return cleaned
+
+
 class ComputeDevice(str, Enum):
     GPU = "gpu"
     CPU = "cpu"
@@ -60,10 +78,15 @@ class WorkerState(str, Enum):
 
 class ServerlessRequest(BaseModel):
     script: str = Field(..., min_length=1, max_length=200_000, description="Python source code to execute on the worker.")
-    timeout: int = Field(default=300, ge=10, le=300, description="Max seconds to wait for boot and execution (10–300).")
+    timeout: Optional[int] = Field(default=None, ge=10, description="Max seconds to wait for boot and execution (defaults to gateway config).")
     accelerator: ComputeDevice = Field(default=ComputeDevice.GPU, description="Target Kaggle accelerator: 'gpu' or 'cpu'.")
     machine_shape: Optional[str] = Field(default=None, max_length=64, description="Optional Kaggle GPU machine shape (defaults to NvidiaTeslaT4 for GPU).")
     env: Dict[str, str] = Field(default_factory=dict, description="Optional non-secret environment variables for the job.")
+
+    @field_validator("machine_shape")
+    @classmethod
+    def _validate_shape(cls, value: Optional[str]) -> Optional[str]:
+        return validate_machine_shape(value)
 
 
 class JobResult(BaseModel):
@@ -86,6 +109,8 @@ class JobSubmission(BaseModel):
 
 class WorkerRegisterRequest(BaseModel):
     tunnel_url: Optional[str] = Field(default=None, max_length=512)
+    tunnel_enabled: Optional[bool] = None
+    worker_id: Optional[str] = Field(default=None, max_length=128)
     gpu_name: Optional[str] = Field(default=None, max_length=256)
     accelerator: Optional[ComputeDevice] = None
     capabilities: list[str] = Field(default_factory=list)
@@ -125,6 +150,11 @@ class StatusResponse(BaseModel):
 class WakeRequest(BaseModel):
     accelerator: ComputeDevice = Field(default=ComputeDevice.GPU, description="Target Kaggle accelerator: 'gpu' or 'cpu'.")
     machine_shape: Optional[str] = Field(default=None, max_length=64, description="Optional Kaggle GPU machine shape (defaults to NvidiaTeslaT4 for GPU).")
+
+    @field_validator("machine_shape")
+    @classmethod
+    def _validate_shape(cls, value: Optional[str]) -> Optional[str]:
+        return validate_machine_shape(value)
 
 
 class WakeResponse(BaseModel):
