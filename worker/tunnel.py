@@ -1,0 +1,109 @@
+"""Pinggy SSH tunnel launcher for exposing /chat and /mcp from Kaggle.
+
+Uses the system `ssh` client (pre-installed on Kaggle) so no extra tunnel
+binary download is required.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import subprocess
+import time
+from typing import Optional
+
+from .worker_config import WorkerSettings
+
+logger = logging.getLogger("worker.tunnel")
+
+PINGGY_URL_RE = re.compile(
+    r"https://(?!dashboard\.|www\.|docs\.|blog\.)[a-zA-Z0-9.-]+\.(?:pinggy-free\.link|(?:free\.)?pinggy\.(?:link|net|io|online))"
+)
+
+
+def extract_pinggy_url(text: str) -> Optional[str]:
+    """Return the first real HTTPS Pinggy tunnel URL found in SSH output, if any."""
+    for match in PINGGY_URL_RE.finditer(text):
+        url = match.group(0).rstrip("/")
+        if url.lower().endswith("dashboard.pinggy.io"):
+            continue
+        return url
+    return None
+
+
+class TunnelProcess:
+    """Manages an outbound `ssh` reverse tunnel to Pinggy."""
+
+    def __init__(self, settings: WorkerSettings) -> None:
+        self.settings = settings
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.public_url: Optional[str] = None
+
+    def _build_ssh_command(self) -> list[str]:
+        target = self.settings.pinggy_host
+        if self.settings.pinggy_token:
+            target = f"{self.settings.pinggy_token}@{target}"
+        return [
+            self.settings.ssh_bin,
+            "-T",
+            "-p",
+            "443",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-R0:127.0.0.1:" + str(self.settings.local_port),
+            target,
+        ]
+
+    def start(self) -> Optional[str]:
+        if not self.settings.enable_tunnel:
+            logger.info("Tunnel disabled; running in outbound pull-queue mode only.")
+            return None
+
+        cmd = self._build_ssh_command()
+        logger.info("Starting Pinggy SSH tunnel via %s", self.settings.pinggy_host)
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except FileNotFoundError:
+            logger.error("SSH binary not found: %s", self.settings.ssh_bin)
+            return None
+
+        deadline = time.time() + 30
+        assert self.proc.stdout is not None
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                logger.warning("Pinggy SSH process exited early (rc=%s).", self.proc.returncode)
+                return None
+            line = self.proc.stdout.readline()
+            if not line:
+                time.sleep(0.2)
+                continue
+            url = extract_pinggy_url(line)
+            if url:
+                self.public_url = url
+                logger.info("Started Pinggy tunnel: %s", self.public_url)
+                return self.public_url
+
+        logger.warning("Timed out waiting for Pinggy tunnel URL.")
+        return None
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
