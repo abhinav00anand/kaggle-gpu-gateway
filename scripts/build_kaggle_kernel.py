@@ -28,19 +28,32 @@ WORKER_MODULE_ORDER = [
     "kaggle_worker.py",
 ]
 
-_RELATIVE_IMPORT_RE = re.compile(
-    r"^\s*from\s+\.(?:worker_config|executor|llm_backend|mcp_server|tunnel)\s+import\s+.*$"
+_RELATIVE_IMPORT_START_RE = re.compile(
+    r"^\s*from\s+\.(?:worker_config|executor|llm_backend|mcp_server|tunnel)\s+import\s+"
 )
 _FUTURE_IMPORT_RE = re.compile(r"^\s*from\s+__future__\s+import\s+annotations\s*$")
+_LOGGER_NAME_RE = re.compile(r"\blogger\b")
 
 
-def _strip_local_imports(source: str) -> str:
+def _strip_local_imports(source: str, module_stem: str) -> str:
     kept: list[str] = []
+    skipping_multiline = False
     for line in source.splitlines():
-        if _RELATIVE_IMPORT_RE.match(line) or _FUTURE_IMPORT_RE.match(line):
+        if skipping_multiline:
+            if ")" in line:
+                skipping_multiline = False
+            continue
+        if _FUTURE_IMPORT_RE.match(line):
+            continue
+        if _RELATIVE_IMPORT_START_RE.match(line):
+            if "(" in line and ")" not in line:
+                skipping_multiline = True
             continue
         kept.append(line)
-    return "\n".join(kept).strip()
+
+    cleaned = "\n".join(kept).strip()
+    # Avoid module-level `logger` overwriting across concatenated modules
+    return _LOGGER_NAME_RE.sub(f"_logger_{module_stem}", cleaned)
 
 
 def build_single_file_worker(
@@ -68,7 +81,7 @@ def build_single_file_worker(
         if not path.is_file():
             raise FileNotFoundError(f"Missing worker module: {path}")
         raw = path.read_text(encoding="utf-8")
-        cleaned = _strip_local_imports(raw)
+        cleaned = _strip_local_imports(raw, path.stem)
         chunks.append(f"\n# {'=' * 20} {filename} {'=' * 20}\n")
         chunks.append(cleaned)
         chunks.append("")
