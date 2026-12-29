@@ -3,11 +3,34 @@
 from __future__ import annotations
 
 import os
+import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any, Dict, Optional
+
+_JOB_PREFIX_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def _safe_job_prefix(job_id: str) -> str:
+    cleaned = _JOB_PREFIX_RE.sub("", job_id[:16])
+    return f"job_{cleaned or 'run'}_"
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate the entire process group on POSIX so child GPU processes exit."""
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _truncate_text(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -90,47 +113,57 @@ def execute_python_script(
         with tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".py",
-            prefix=f"job_{job_id[:8]}_",
+            prefix=_safe_job_prefix(job_id),
             encoding="utf-8",
             delete=False,
         ) as handle:
             handle.write(script)
             temp_path = handle.name
 
-        proc = subprocess.run(
-            [sys.executable, temp_path],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(1, min(timeout_s, 300)),
-            env=env,
-        )
+        effective_timeout = max(1, min(timeout_s, 300))
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": env,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen([sys.executable, temp_path], **popen_kwargs)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=effective_timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            try:
+                raw_out, raw_err = proc.communicate(timeout=5)
+            except Exception:
+                raw_out, raw_err = "", ""
+            duration = round(time.monotonic() - start, 3)
+            stdout, out_trunc = _truncate_text(raw_out or "", max_output_bytes)
+            stderr, err_trunc = _truncate_text(
+                f"{raw_err or ''}\nJob timed out after {effective_timeout}s.".strip(),
+                max_output_bytes,
+            )
+            return {
+                "job_id": job_id,
+                "ok": False,
+                "returncode": -1,
+                "stdout": stdout,
+                "stderr": stderr,
+                "duration_s": duration,
+                "truncated": out_trunc or err_trunc,
+            }
+
         duration = round(time.monotonic() - start, 3)
-        stdout, out_trunc = _truncate_text(proc.stdout or "", max_output_bytes)
-        stderr, err_trunc = _truncate_text(proc.stderr or "", max_output_bytes)
+        stdout, out_trunc = _truncate_text(raw_out or "", max_output_bytes)
+        stderr, err_trunc = _truncate_text(raw_err or "", max_output_bytes)
         return {
             "job_id": job_id,
             "ok": proc.returncode == 0,
             "returncode": proc.returncode,
-            "stdout": stdout,
-            "stderr": stderr,
-            "duration_s": duration,
-            "truncated": out_trunc or err_trunc,
-        }
-    except subprocess.TimeoutExpired as exc:
-        duration = round(time.monotonic() - start, 3)
-        raw_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
-        raw_err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
-        stdout, out_trunc = _truncate_text(raw_out, max_output_bytes)
-        stderr, err_trunc = _truncate_text(
-            f"{raw_err}\nJob timed out after {timeout_s}s.".strip(),
-            max_output_bytes,
-        )
-        return {
-            "job_id": job_id,
-            "ok": False,
-            "returncode": -1,
             "stdout": stdout,
             "stderr": stderr,
             "duration_s": duration,

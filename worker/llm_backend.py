@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Dict, List
 
 import requests
@@ -18,11 +19,12 @@ class LLMBackend:
     def __init__(self, settings: WorkerSettings) -> None:
         self.settings = settings
         self._pipeline = None
+        self._lock = threading.Lock()
 
     def is_enabled(self) -> bool:
         return self.settings.llm_backend in {"ollama", "transformers"}
 
-    def load(self) -> None:
+    def _load_unlocked(self) -> None:
         if self.settings.llm_backend != "transformers":
             return
         if not self.settings.llm_model:
@@ -36,9 +38,14 @@ class LLMBackend:
             "text-generation",
             model=self.settings.llm_model,
             device_map=device_map,
-            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+            dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
         )
         logger.info("Transformers model loaded.")
+
+    def load(self) -> None:
+        with self._lock:
+            if self._pipeline is None:
+                self._load_unlocked()
 
     def chat(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         backend = self.settings.llm_backend
@@ -93,14 +100,15 @@ class LLMBackend:
             }
 
         try:
-            if self._pipeline is None:
-                self.load()
-            outputs = self._pipeline(
-                messages,
-                max_new_tokens=max_tokens,
-                temperature=temperature,
-                do_sample=temperature > 0,
-            )
+            with self._lock:
+                if self._pipeline is None:
+                    self._load_unlocked()
+                outputs = self._pipeline(
+                    messages,
+                    max_new_tokens=max_tokens,
+                    temperature=temperature,
+                    do_sample=temperature > 0,
+                )
         except Exception as exc:
             logger.error("Transformers inference failed: %s", exc)
             return {"ok": False, "error": "Model inference failed."}

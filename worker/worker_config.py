@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 
 def _load_kaggle_secret(name: str) -> str:
@@ -17,6 +18,33 @@ def _load_kaggle_secret(name: str) -> str:
         return (UserSecretsClient().get_secret(name) or "").strip()
     except Exception:
         return ""
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int | None = None) -> int:
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}, got {value}")
+    return value
+
+
+def _validate_gateway_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https" and host:
+        return cleaned
+    if scheme == "http" and host in {"127.0.0.1", "localhost"}:
+        return cleaned
+    raise ValueError(
+        f"GATEWAY_URL must use https:// (or http://localhost for local dev), got {url!r}"
+    )
 
 
 @dataclass(frozen=True)
@@ -37,7 +65,7 @@ class WorkerSettings:
 
     @classmethod
     def from_env(cls) -> "WorkerSettings":
-        gateway_url = _load_kaggle_secret("GATEWAY_URL").rstrip("/")
+        gateway_url = _load_kaggle_secret("GATEWAY_URL")
         worker_token = _load_kaggle_secret("WORKER_TOKEN")
         if not gateway_url:
             raise ValueError("Missing required secret/env: GATEWAY_URL")
@@ -45,11 +73,11 @@ class WorkerSettings:
             raise ValueError("Missing required secret/env: WORKER_TOKEN")
 
         return cls(
-            gateway_url=gateway_url,
+            gateway_url=_validate_gateway_url(gateway_url),
             worker_token=worker_token,
-            idle_shutdown_s=int(os.environ.get("IDLE_SHUTDOWN_S", "300")),
-            heartbeat_interval_s=int(os.environ.get("HEARTBEAT_INTERVAL_S", "15")),
-            local_port=int(os.environ.get("LOCAL_PORT", "9000")),
+            idle_shutdown_s=_env_int("IDLE_SHUTDOWN_S", 300, minimum=10),
+            heartbeat_interval_s=_env_int("HEARTBEAT_INTERVAL_S", 15, minimum=1),
+            local_port=_env_int("LOCAL_PORT", 9000, minimum=1, maximum=65535),
             enable_tunnel=os.environ.get("ENABLE_TUNNEL", "true").strip().lower() in {"1", "true", "yes"},
             ssh_bin=os.environ.get("SSH_BIN", "ssh").strip() or "ssh",
             pinggy_host=os.environ.get("PINGGY_HOST", "a.pinggy.io").strip() or "a.pinggy.io",
@@ -57,5 +85,5 @@ class WorkerSettings:
             llm_backend=os.environ.get("LLM_BACKEND", "transformers").strip().lower(),
             llm_model=os.environ.get("LLM_MODEL", "Qwen/Qwen2.5-0.5B-Instruct").strip(),
             ollama_url=os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
-            max_output_bytes=int(os.environ.get("MAX_OUTPUT_BYTES", "200000")),
+            max_output_bytes=_env_int("MAX_OUTPUT_BYTES", 200_000, minimum=1024),
         )

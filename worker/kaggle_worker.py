@@ -14,6 +14,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Dict, Iterator, Optional
 
@@ -49,7 +50,9 @@ class BearerAuthASGIMiddleware:
             }
             auth = headers.get("authorization", "")
             provided = auth.split(" ", 1)[1].strip() if auth.lower().startswith("bearer ") else ""
-            if not provided or not hmac.compare_digest(provided, self.expected_token):
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"), self.expected_token.encode("utf-8")
+            ):
                 body = b'{"detail":"Invalid or missing bearer token"}'
                 await send(
                     {
@@ -75,9 +78,12 @@ class WorkerRuntime:
         self.gpu_name = detect_gpu_name()
         self.accelerator = detect_accelerator()
         self.tunnel_url: Optional[str] = None
+        self.worker_id = uuid.uuid4().hex
         self.last_activity = time.time()
         self._active_jobs = 0
         self._activity_lock = threading.Lock()
+        self._exit_lock = threading.Lock()
+        self._exiting = False
         self.stop_event = threading.Event()
         self.headers = {"Authorization": f"Bearer {settings.worker_token}"}
 
@@ -117,7 +123,9 @@ class WorkerRuntime:
         if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(status_code=401, detail="Missing bearer token")
         provided = authorization.split(" ", 1)[1].strip()
-        if not hmac.compare_digest(provided, self.settings.worker_token):
+        if not hmac.compare_digest(
+            provided.encode("utf-8"), self.settings.worker_token.encode("utf-8")
+        ):
             raise HTTPException(status_code=401, detail="Invalid bearer token")
 
     def build_local_app(self) -> FastAPI:
@@ -162,13 +170,24 @@ class WorkerRuntime:
 
         return app
 
+    def _ensure_tunnel_alive(self) -> None:
+        if not self.settings.enable_tunnel:
+            return
+        proc = self.tunnel.proc
+        if proc is not None and proc.poll() is not None:
+            logger.warning("Pinggy tunnel exited (rc=%s); restarting...", proc.returncode)
+            self.tunnel_url = self.tunnel.start()
+
     def heartbeat_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
+                self._ensure_tunnel_alive()
                 resp = requests.post(
                     f"{self.settings.gateway_url}/internal/register",
                     json={
                         "tunnel_url": self.tunnel_url,
+                        "tunnel_enabled": self.settings.enable_tunnel,
+                        "worker_id": self.worker_id,
                         "gpu_name": self.gpu_name,
                         "accelerator": self.accelerator,
                         "capabilities": self.capabilities(),
@@ -183,6 +202,37 @@ class WorkerRuntime:
             except Exception as exc:
                 logger.warning("Heartbeat failed: %s", exc)
             self.stop_event.wait(self.settings.heartbeat_interval_s)
+
+    def _post_job_result(self, result: Dict[str, Any]) -> bool:
+        """POST job result with retry on transient errors; returns should_shutdown."""
+        for attempt in range(1, 4):
+            try:
+                resp = requests.post(
+                    f"{self.settings.gateway_url}/internal/result",
+                    json=result,
+                    headers=self.headers,
+                    timeout=15,
+                )
+                if resp.ok:
+                    try:
+                        return bool(resp.json().get("should_shutdown"))
+                    except ValueError:
+                        return False
+                logger.warning(
+                    "Posting result for %s failed (HTTP %s, attempt %d/3)",
+                    result.get("job_id"),
+                    resp.status_code,
+                    attempt,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Posting result for %s error (attempt %d/3): %s",
+                    result.get("job_id"),
+                    attempt,
+                    exc,
+                )
+            time.sleep(attempt)
+        return False
 
     def idle_watchdog_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -226,20 +276,23 @@ class WorkerRuntime:
                         extra_env=job.get("env"),
                         max_output_bytes=self.settings.max_output_bytes,
                     )
-                    requests.post(
-                        f"{self.settings.gateway_url}/internal/result",
-                        json=result,
-                        headers=self.headers,
-                        timeout=15,
-                    )
+                    should_shutdown = self._post_job_result(result)
+                if should_shutdown:
+                    logger.info("Shutdown requested by gateway. Exiting.")
+                    self.request_exit()
+                    return
             except Exception as exc:
                 logger.warning("Job poll loop error: %s", exc)
                 time.sleep(2)
 
     def request_exit(self) -> None:
-        self.stop_event.set()
-        self.tunnel.stop()
-        os._exit(0)
+        with self._exit_lock:
+            if self._exiting:
+                return
+            self._exiting = True
+            self.stop_event.set()
+            self.tunnel.stop()
+            os._exit(0)
 
     def _start_tunnel_service(self) -> None:
         try:
