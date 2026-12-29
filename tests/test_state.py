@@ -28,7 +28,8 @@ def test_worker_state_transitions():
 def test_completed_history_is_bounded():
     state = GatewayState(history_limit=2)
     for idx in range(3):
-        state.store_result(
+        state.known_jobs.add(f"job-{idx}")
+        assert state.store_result(
             JobResult(
                 job_id=f"job-{idx}",
                 ok=True,
@@ -37,7 +38,25 @@ def test_completed_history_is_bounded():
                 stderr="",
                 duration_s=0.1,
             )
-        )
+        ) is True
     assert state.get_result("job-0") is None
     assert state.get_result("job-1") is not None
     assert state.get_result("job-2") is not None
+
+
+def test_store_result_ignores_unknown_job_ids():
+    state = GatewayState(history_limit=2)
+    assert (
+        state.store_result(
+            JobResult(
+                job_id="unknown-job",
+                ok=True,
+                returncode=0,
+                stdout="fake",
+                stderr="",
+                duration_s=0.1,
+            )
+        )
+        is False
+    )
+    assert state.get_result("unknown-job") is None

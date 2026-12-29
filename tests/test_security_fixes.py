@@ -159,3 +159,27 @@ def test_state_uses_configurable_boot_cooldown():
     state.mark_boot_pushed(now=100.0)
     assert state.current_state(now=150.0) == WorkerState.BOOTING
     assert state.current_state(now=165.0) == WorkerState.OFFLINE
+
+
+def test_cancelled_jobs_uses_lru_eviction():
+    state = GatewayState(history_limit=1)  # max_cancelled = 4
+    for i in range(5):
+        state.cancel_job(f"job-{i}")
+    # Oldest entry evicted, newest entries preserved
+    assert state.is_job_cancelled("job-0") is False
+    assert state.is_job_cancelled("job-4") is True
+    assert state.consume_cancelled("job-4") is True
+    assert state.is_job_cancelled("job-4") is False
+
+
+def test_llm_backend_rejects_non_list_messages():
+    settings = WorkerSettings(
+        gateway_url="https://demo.onrender.com",
+        worker_token="worker-secret-token-123",
+        llm_backend="ollama",
+        llm_model="llama3",
+    )
+    backend = LLMBackend(settings)
+    assert backend.chat({"messages": "not-a-list"})["ok"] is False
+    assert backend.chat({"messages": ["bad"]})["ok"] is False
+
