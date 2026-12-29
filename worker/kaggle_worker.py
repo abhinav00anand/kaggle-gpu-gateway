@@ -12,6 +12,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -78,8 +79,9 @@ class WorkerRuntime:
         self.gpu_name = detect_gpu_name()
         self.accelerator = detect_accelerator()
         self.tunnel_url: Optional[str] = None
+        self._mcp_ready: bool = False
         self.worker_id = uuid.uuid4().hex
-        self.last_activity = time.time()
+        self.last_activity = time.monotonic()
         self._active_jobs = 0
         self._activity_lock = threading.Lock()
         self._exit_lock = threading.Lock()
@@ -89,23 +91,23 @@ class WorkerRuntime:
 
     def touch(self) -> None:
         with self._activity_lock:
-            self.last_activity = time.time()
+            self.last_activity = time.monotonic()
 
     @contextmanager
     def activity_scope(self) -> Iterator[None]:
         """Track an active job so the idle watchdog never kills work mid-run."""
         with self._activity_lock:
             self._active_jobs += 1
-            self.last_activity = time.time()
+            self.last_activity = time.monotonic()
         try:
             yield
         finally:
             with self._activity_lock:
                 self._active_jobs = max(0, self._active_jobs - 1)
-                self.last_activity = time.time()
+                self.last_activity = time.monotonic()
 
     def is_idle_expired(self, now: Optional[float] = None) -> bool:
-        current = time.time() if now is None else now
+        current = time.monotonic() if now is None else now
         with self._activity_lock:
             if self._active_jobs > 0:
                 return False
@@ -113,9 +115,9 @@ class WorkerRuntime:
 
     def capabilities(self) -> list[str]:
         caps = ["serverless"]
-        if self.tunnel_url and self.llm.is_enabled():
+        if self.tunnel_url and self.llm.is_enabled() and self.settings.llm_model:
             caps.append("chat")
-        if self.tunnel_url:
+        if self.tunnel_url and self._mcp_ready:
             caps.append("mcp")
         return caps
 
@@ -156,9 +158,11 @@ class WorkerRuntime:
             return result
 
         if mcp_app is not None:
+            self._mcp_ready = True
             protected_mcp = BearerAuthASGIMiddleware(mcp_app, self.settings.worker_token)
             app.mount("/mcp", protected_mcp)  # type: ignore[arg-type]
         else:
+            self._mcp_ready = False
 
             @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
             @app.api_route("/mcp/{subpath:path}", methods=["GET", "POST", "DELETE"])
@@ -195,6 +199,13 @@ class WorkerRuntime:
                     headers=self.headers,
                     timeout=10,
                 )
+                if resp.status_code in {401, 403}:
+                    logger.error(
+                        "Gateway rejected WORKER_TOKEN (HTTP %s). Exiting to avoid burning GPU quota.",
+                        resp.status_code,
+                    )
+                    self.request_exit()
+                    return
                 if resp.ok and resp.json().get("should_shutdown"):
                     logger.info("Shutdown requested by gateway. Exiting.")
                     self.request_exit()
@@ -251,20 +262,27 @@ class WorkerRuntime:
                 resp = requests.get(
                     f"{self.settings.gateway_url}/internal/next-job",
                     headers=self.headers,
-                    timeout=35,
+                    timeout=self.settings.poll_timeout_s,
                 )
+                if resp.status_code in {401, 403}:
+                    logger.error(
+                        "Gateway rejected WORKER_TOKEN on next-job (HTTP %s). Exiting to avoid burning GPU quota.",
+                        resp.status_code,
+                    )
+                    self.request_exit()
+                    return
                 if not resp.ok:
                     logger.warning("next-job returned HTTP %s", resp.status_code)
                     time.sleep(2)
                     continue
                 data = resp.json()
-                if data.get("should_shutdown"):
-                    logger.info("Shutdown requested by gateway. Exiting.")
-                    self.request_exit()
-                    return
-
                 job = data.get("job")
+                should_shutdown = bool(data.get("should_shutdown"))
                 if not job:
+                    if should_shutdown:
+                        logger.info("Shutdown requested by gateway. Exiting.")
+                        self.request_exit()
+                        return
                     continue
 
                 logger.info("Running serverless job %s", job["job_id"])
@@ -273,10 +291,11 @@ class WorkerRuntime:
                         job_id=job["job_id"],
                         script=job["script"],
                         timeout_s=job.get("timeout", 300),
+                        max_timeout_s=self.settings.max_job_timeout_s,
                         extra_env=job.get("env"),
                         max_output_bytes=self.settings.max_output_bytes,
                     )
-                    should_shutdown = self._post_job_result(result)
+                    should_shutdown = self._post_job_result(result) or should_shutdown
                 if should_shutdown:
                     logger.info("Shutdown requested by gateway. Exiting.")
                     self.request_exit()
@@ -294,6 +313,16 @@ class WorkerRuntime:
             self.tunnel.stop()
             os._exit(0)
 
+    def _wait_for_local_server(self, timeout_s: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", self.settings.local_port), timeout=0.5):
+                    return True
+            except OSError:
+                time.sleep(0.1)
+        return False
+
     def _start_tunnel_service(self) -> None:
         try:
             app = self.build_local_app()
@@ -306,6 +335,9 @@ class WorkerRuntime:
                 )
             )
             threading.Thread(target=server.run, daemon=True).start()
+            if not self._wait_for_local_server():
+                logger.error("Local worker HTTP server did not bind on 127.0.0.1:%s", self.settings.local_port)
+                return
             self.tunnel_url = self.tunnel.start()
         except Exception as exc:
             logger.exception("Failed to start local /chat+/mcp server or Pinggy tunnel: %s", exc)

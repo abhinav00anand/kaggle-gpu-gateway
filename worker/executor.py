@@ -101,6 +101,7 @@ def execute_python_script(
     job_id: str,
     script: str,
     timeout_s: int = 300,
+    max_timeout_s: int = 600,
     extra_env: Optional[Dict[str, str]] = None,
     max_output_bytes: int = 200_000,
 ) -> Dict[str, Any]:
@@ -120,7 +121,7 @@ def execute_python_script(
             handle.write(script)
             temp_path = handle.name
 
-        effective_timeout = max(1, min(timeout_s, 300))
+        effective_timeout = max(1, min(timeout_s, max_timeout_s))
         popen_kwargs: Dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,

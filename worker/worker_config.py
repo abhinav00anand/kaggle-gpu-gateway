@@ -62,6 +62,8 @@ class WorkerSettings:
     llm_model: str = "Qwen/Qwen2.5-0.5B-Instruct"
     ollama_url: str = "http://127.0.0.1:11434"
     max_output_bytes: int = 200_000
+    poll_timeout_s: int = 45
+    max_job_timeout_s: int = 600
 
     @classmethod
     def from_env(cls) -> "WorkerSettings":
@@ -86,4 +88,6 @@ class WorkerSettings:
             llm_model=os.environ.get("LLM_MODEL", "Qwen/Qwen2.5-0.5B-Instruct").strip(),
             ollama_url=os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
             max_output_bytes=_env_int("MAX_OUTPUT_BYTES", 200_000, minimum=1024),
+            poll_timeout_s=_env_int("POLL_TIMEOUT_S", 45, minimum=5, maximum=300),
+            max_job_timeout_s=_env_int("MAX_JOB_TIMEOUT_S", 600, minimum=10, maximum=3600),
         )

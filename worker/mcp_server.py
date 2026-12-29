@@ -41,6 +41,7 @@ def _ensure_mcp_installed() -> bool:
     except (ImportError, ModuleNotFoundError):
         pass
 
+    import importlib
     import subprocess
     import sys
 
@@ -54,6 +55,7 @@ def _ensure_mcp_installed() -> bool:
     if proc.returncode != 0:
         logger.warning("Failed to install `mcp<2`: %s", proc.stderr.strip())
         return False
+    importlib.invalidate_caches()
     return True
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -73,6 +74,17 @@ class TunnelProcess:
         except Exception:
             pass
 
+    @staticmethod
+    def _reader_thread(stream: IO[str], lines: "queue.Queue[Optional[str]]") -> None:
+        """Read SSH stdout into a queue so start() never blocks past deadline."""
+        try:
+            for line in stream:
+                lines.put(line)
+        except Exception:
+            pass
+        finally:
+            lines.put(None)
+
     def start(self) -> Optional[str]:
         if not self.settings.enable_tunnel:
             logger.info("Tunnel disabled; running in outbound pull-queue mode only.")
@@ -94,25 +106,40 @@ class TunnelProcess:
             logger.error("SSH binary not found: %s", self.settings.ssh_bin)
             return None
 
-        deadline = time.time() + 30
         assert self.proc.stdout is not None
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                logger.warning("Pinggy SSH process exited early (rc=%s).", self.proc.returncode)
-                return None
-            line = self.proc.stdout.readline()
-            if not line:
-                time.sleep(0.2)
+        line_queue: "queue.Queue[Optional[str]]" = queue.Queue()
+        reader = threading.Thread(
+            target=self._reader_thread,
+            args=(self.proc.stdout, line_queue),
+            daemon=True,
+        )
+        reader.start()
+
+        deadline = time.monotonic() + 30
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = line_queue.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                if self.proc.poll() is not None:
+                    logger.warning("Pinggy SSH process exited early (rc=%s).", self.proc.returncode)
+                    return None
                 continue
+            if line is None:
+                logger.warning("Pinggy SSH stdout closed before emitting a tunnel URL (rc=%s).", self.proc.poll())
+                return None
             url = extract_pinggy_url(line)
             if url:
                 self.public_url = url
                 logger.info("Started Pinggy tunnel: %s", self.public_url)
-                threading.Thread(
-                    target=self._drain_stream,
-                    args=(self.proc.stdout,),
-                    daemon=True,
-                ).start()
+                def _drain_remaining() -> None:
+                    while True:
+                        item = line_queue.get()
+                        if item is None:
+                            break
+                threading.Thread(target=_drain_remaining, daemon=True).start()
                 return self.public_url
 
         logger.warning("Timed out waiting for Pinggy tunnel URL.")

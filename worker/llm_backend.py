@@ -57,6 +57,8 @@ class LLMBackend:
 
         messages: List[Dict[str, str]] = payload.get("messages") or []
         prompt = payload.get("prompt")
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            return {"ok": False, "error": "'messages' must be a list of message objects."}
         if not messages and prompt:
             messages = [{"role": "user", "content": str(prompt)}]
         if not messages:
@@ -103,12 +105,13 @@ class LLMBackend:
             with self._lock:
                 if self._pipeline is None:
                     self._load_unlocked()
-                outputs = self._pipeline(
-                    messages,
-                    max_new_tokens=max_tokens,
-                    temperature=temperature,
-                    do_sample=temperature > 0,
-                )
+                gen_kwargs: Dict[str, Any] = {
+                    "max_new_tokens": max_tokens,
+                    "do_sample": temperature > 0,
+                }
+                if temperature > 0:
+                    gen_kwargs["temperature"] = temperature
+                outputs = self._pipeline(messages, **gen_kwargs)
         except Exception as exc:
             logger.error("Transformers inference failed: %s", exc)
             return {"ok": False, "error": "Model inference failed."}
