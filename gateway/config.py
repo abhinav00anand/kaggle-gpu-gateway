@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
@@ -57,6 +58,16 @@ class GatewaySettings:
             raise ValueError("API_TOKEN and WORKER_TOKEN must be distinct secrets")
         if self.serverless_default_timeout_s > self.serverless_max_timeout_s:
             raise ValueError("SERVERLESS_DEFAULT_TIMEOUT_S cannot exceed SERVERLESS_MAX_TIMEOUT_S")
+        if self.public_url:
+            parsed = urlparse(self.public_url)
+            scheme = parsed.scheme.lower()
+            host = (parsed.hostname or "").lower()
+            if not (scheme == "https" and host) and not (
+                scheme == "http" and host in {"127.0.0.1", "localhost"}
+            ):
+                raise ValueError(
+                    f"GATEWAY_URL must use https:// (or http://localhost for local dev), got {self.public_url!r}"
+                )
 
     @classmethod
     def from_env(cls) -> "GatewaySettings":

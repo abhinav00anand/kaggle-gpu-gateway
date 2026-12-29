@@ -88,13 +88,25 @@ class ServerlessRequest(BaseModel):
     def _validate_shape(cls, value: Optional[str]) -> Optional[str]:
         return validate_machine_shape(value)
 
+    @field_validator("env")
+    @classmethod
+    def _validate_env(cls, value: Dict[str, str]) -> Dict[str, str]:
+        if len(value) > 32:
+            raise ValueError("env may contain at most 32 entries")
+        for k, v in value.items():
+            if len(k) > 64:
+                raise ValueError(f"env key {k[:16]!r}... exceeds 64 characters")
+            if len(v) > 1024:
+                raise ValueError(f"env value for {k!r} exceeds 1024 characters")
+        return value
+
 
 class JobResult(BaseModel):
-    job_id: str
+    job_id: str = Field(..., min_length=1, max_length=128)
     ok: bool
     returncode: int
-    stdout: str
-    stderr: str
+    stdout: str = Field(..., max_length=250_000)
+    stderr: str = Field(..., max_length=250_000)
     duration_s: float
     truncated: bool = False
     finished_at: Optional[float] = None
@@ -113,7 +125,7 @@ class WorkerRegisterRequest(BaseModel):
     worker_id: Optional[str] = Field(default=None, max_length=128)
     gpu_name: Optional[str] = Field(default=None, max_length=256)
     accelerator: Optional[ComputeDevice] = None
-    capabilities: list[str] = Field(default_factory=list)
+    capabilities: list[str] = Field(default_factory=list, max_length=20)
 
     @field_validator("tunnel_url")
     @classmethod

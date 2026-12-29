@@ -42,7 +42,7 @@ async def wait_for_worker_tunnel(request: Request, wait_timeout_s: int) -> str:
     launcher = request.app.state.launcher
 
     await launcher.ensure_worker_booting()
-    deadline = time.time() + wait_timeout_s
+    deadline = time.monotonic() + wait_timeout_s
 
     while True:
         if state.is_worker_online():
@@ -53,7 +53,7 @@ async def wait_for_worker_tunnel(request: Request, wait_timeout_s: int) -> str:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Worker is online with ENABLE_TUNNEL=false; /chat and /mcp are unavailable.",
                 )
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             raise HTTPException(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 detail=(
@@ -119,8 +119,13 @@ async def proxy_request_to_worker(
     if request.url.query:
         target = f"{target}?{request.url.query}"
 
+    connection_header = request.headers.get("connection", "")
+    dynamic_hop_by_hop = {
+        h.strip().lower() for h in connection_header.split(",") if h.strip()
+    }
+    excluded_headers = _HOP_BY_HOP_HEADERS | dynamic_hop_by_hop
     headers = {
-        k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP_HEADERS
+        k: v for k, v in request.headers.items() if k.lower() not in excluded_headers
     }
     headers["Authorization"] = f"Bearer {settings.worker_token}"
     # Skip Pinggy free-tier browser interstitial screen for API/MCP clients
@@ -171,6 +176,12 @@ async def proxy_request_to_worker(
         content = await upstream.aread()
     finally:
         await upstream.aclose()
+
+    if upstream.status_code in {204, 304}:
+        return Response(
+            status_code=upstream.status_code,
+            headers=passthrough_headers,
+        )
 
     return Response(
         content=content,

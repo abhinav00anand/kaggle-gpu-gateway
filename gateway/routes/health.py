@@ -24,7 +24,7 @@ async def health() -> dict[str, str]:
 async def status(request: Request) -> StatusResponse:
     """Return current Kaggle worker state, accelerator, and queue metrics."""
     state = request.app.state.gateway_state
-    now = time.time()
+    now = time.monotonic()
     online = state.is_worker_online(now)
     return StatusResponse(
         state=state.current_state(now),

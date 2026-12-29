@@ -89,8 +89,24 @@ class KaggleLauncher:
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Existing kernel-metadata.json is invalid; check gateway logs.",
                 ) from exc
+            if not isinstance(data, dict):
+                logger.error("Kernel metadata at %s must be a JSON object", metadata)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Existing kernel-metadata.json must be a JSON object.",
+                )
+
+            if not isinstance(data, dict):
+                logger.error("Kernel metadata at %s must be a JSON object", metadata)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Existing kernel-metadata.json must be a JSON object.",
+                )
 
             changed = False
+            if data.get("is_private") is not True:
+                data["is_private"] = True
+                changed = True
             if bool(data.get("enable_gpu")) != enable_gpu:
                 data["enable_gpu"] = enable_gpu
                 changed = True
@@ -158,7 +174,7 @@ class KaggleLauncher:
             if self.state.is_worker_online():
                 return self._check_online_compatibility(accelerator, strict_accelerator)
 
-            now = time.time()
+            now = time.monotonic()
             elapsed = now - self.state.last_boot_push
             if self.state.last_boot_push > 0 and elapsed < self.settings.boot_cooldown_s:
                 logger.debug("Skipping kernel push; cooldown active (%.1fs elapsed).", elapsed)
@@ -170,6 +186,7 @@ class KaggleLauncher:
             self.state.mark_boot_pushed(now, accelerator=accelerator)
             logger.info("Pushing Kaggle kernel from %s (accelerator=%s)", kernel_dir, accelerator.value)
 
+            proc: asyncio.subprocess.Process | None = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     self.settings.kaggle_cli,
@@ -188,11 +205,26 @@ class KaggleLauncher:
                     detail="Kaggle CLI is not available on the gateway host.",
                 ) from exc
             except asyncio.TimeoutError as exc:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
                 self.state.clear_boot_push()
                 raise HTTPException(
                     status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                     detail="Timed out invoking Kaggle CLI to boot GPU worker.",
                 ) from exc
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    try:
+                        await proc.wait()
+                    except Exception:
+                        pass
+                self.state.clear_boot_push()
+                raise
             finally:
                 if self.settings.kaggle_kernel_id and self.settings.inject_worker_secrets:
                     pushed_script = kernel_dir / "kaggle_worker.py"

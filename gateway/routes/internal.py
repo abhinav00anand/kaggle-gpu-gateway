@@ -63,13 +63,20 @@ async def next_job(request: Request) -> NextJobResponse:
             job = await asyncio.wait_for(state.job_queue.get(), timeout=remaining)
         except asyncio.TimeoutError:
             return NextJobResponse(job=None, should_shutdown=state.shutdown_requested)
+        except asyncio.CancelledError:
+            raise
 
         if state.consume_cancelled(job.job_id):
             logger.info("Skipping cancelled/timed-out job %s", job.job_id)
             continue
 
+        if state.shutdown_requested:
+            # Re-enqueue so the job isn't lost while this worker shuts down
+            await state.job_queue.put(job)
+            return NextJobResponse(job=None, should_shutdown=True)
+
         logger.info("Dispatched job %s to GPU worker", job.job_id)
-        return NextJobResponse(job=job, should_shutdown=state.shutdown_requested)
+        return NextJobResponse(job=job, should_shutdown=False)
 
 
 @router.post("/result", response_model=WorkerHeartbeatResponse)
@@ -77,6 +84,9 @@ async def submit_result(payload: JobResult, request: Request) -> WorkerHeartbeat
     """Accept a finished job result from the worker and unblock waiting callers."""
     state = request.app.state.gateway_state
     state.record_worker_heartbeat()
-    state.store_result(payload)
+    stored = state.store_result(payload)
+    if not stored:
+        logger.warning("Ignoring result for unknown job_id %s", payload.job_id)
+        return WorkerHeartbeatResponse(ok=False, should_shutdown=state.shutdown_requested)
     logger.info("Stored result for job %s (ok=%s, rc=%s)", payload.job_id, payload.ok, payload.returncode)
     return WorkerHeartbeatResponse(ok=True, should_shutdown=state.shutdown_requested)
