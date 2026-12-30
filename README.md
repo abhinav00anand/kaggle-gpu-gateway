@@ -107,6 +107,21 @@ curl https://your-gateway.onrender.com/status -H "Authorization: Bearer $API_TOK
 curl -X POST https://your-gateway.onrender.com/shutdown -H "Authorization: Bearer $API_TOKEN"
 ```
 
+### Connect via MCP (Claude Desktop / Cursor)
+Add the following to your MCP client configuration (call `/wake` first if the worker is asleep):
+```json
+{
+  "mcpServers": {
+    "kaggle-gpu-gateway": {
+      "url": "https://your-gateway.onrender.com/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_API_TOKEN"
+      }
+    }
+  }
+}
+```
+
 ---
 
 ## Configuration
