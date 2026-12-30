@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/abhinav00anand/kaggle-gpu-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/abhinav00anand/kaggle-gpu-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
 A clean, self-hosted gateway that puts a **single authenticated HTTPS URL** in front of an on-demand **Kaggle GPU/CPU worker** — supporting:
 

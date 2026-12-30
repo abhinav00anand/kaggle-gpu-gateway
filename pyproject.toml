@@ -9,14 +9,13 @@ description = "Personal on-demand gateway for Kaggle GPU/CPU /serverless, /chat,
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Abhinav Anand" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 keywords = ["kaggle", "gpu", "serverless", "fastapi", "mcp", "pinggy", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Framework :: FastAPI",
